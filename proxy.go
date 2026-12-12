@@ -1,0 +1,530 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+var (
+	ErrGoplsNotFound    = errors.New("gops-guard: underlying gopls binary not found")
+	ErrInvalidLSPHeader = errors.New("gops-guard: invalid LSP message header")
+	ErrMissingLength    = errors.New("gops-guard: missing Content-Length header")
+)
+
+const (
+	maxLSPHeaderSize  = 64 * 1024
+	maxLSPMessageSize = 64 * 1024 * 1024
+)
+
+type lspEnvelope struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
+}
+
+type LSPProxy struct {
+	rules       *RuleStore
+	in          io.Reader
+	out         io.Writer
+	errOut      io.Writer
+	toServerMu  sync.Mutex
+	toClientMu  sync.Mutex
+	stateMu     sync.Mutex
+	initReqID   string
+	pendingComp map[string]string
+	goplsDiags  map[string][]json.RawMessage
+	archDiags   map[string][]Diagnostic
+}
+
+func NewLSPProxy(rules *RuleStore, in io.Reader, out, errOut io.Writer) *LSPProxy {
+	if in == nil {
+		in = os.Stdin
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	return &LSPProxy{
+		rules:       rules,
+		in:          in,
+		out:         out,
+		errOut:      errOut,
+		pendingComp: make(map[string]string),
+		goplsDiags:  make(map[string][]json.RawMessage),
+		archDiags:   make(map[string][]Diagnostic),
+	}
+}
+
+func (p *LSPProxy) Run(args []string) error {
+	realGopls, err := findRealGopls()
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.Command(realGopls, args...)
+	cmd.Stderr = p.errOut
+
+	serverIn, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("create gopls stdin pipe: %w", err)
+	}
+	serverOut, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("create gopls stdout pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start gopls (%s): %w", realGopls, err)
+	}
+
+	errCh := make(chan error, 2)
+
+	// Client -> Server (gopls)
+	go func() {
+		reader := bufio.NewReaderSize(p.in, 64*1024)
+		for {
+			body, readErr := readLSPMessage(reader)
+			if readErr != nil {
+				_ = serverIn.Close()
+				errCh <- readErr
+				return
+			}
+			p.inspectClientMessage(body)
+			if writeErr := writeLSPMessage(serverIn, &p.toServerMu, body); writeErr != nil {
+				errCh <- writeErr
+				return
+			}
+		}
+	}()
+
+	serverDone := make(chan struct{})
+
+	// Server (gopls) -> Client
+	go func() {
+		defer close(serverDone)
+		reader := bufio.NewReaderSize(serverOut, 64*1024)
+		for {
+			body, readErr := readLSPMessage(reader)
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			outBody, skip := p.transformServerMessage(body)
+			if skip {
+				continue
+			}
+			if writeErr := writeLSPMessage(p.out, &p.toClientMu, outBody); writeErr != nil {
+				_ = serverIn.Close()
+				errCh <- writeErr
+				return
+			}
+		}
+	}()
+
+	<-errCh
+	<-serverDone
+	return cmd.Wait()
+}
+
+func (p *LSPProxy) inspectClientMessage(body []byte) {
+	var msg lspEnvelope
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return
+	}
+
+	switch msg.Method {
+	case "initialize":
+		if len(msg.ID) > 0 {
+			p.stateMu.Lock()
+			p.initReqID = string(msg.ID)
+			p.stateMu.Unlock()
+		}
+		var params struct {
+			RootURI          string `json:"rootUri"`
+			WorkspaceFolders []struct {
+				URI string `json:"uri"`
+			} `json:"workspaceFolders"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			if len(params.WorkspaceFolders) > 0 && params.WorkspaceFolders[0].URI != "" {
+				p.rules.SetWorkspace(uriToFilePath(params.WorkspaceFolders[0].URI))
+			} else if params.RootURI != "" {
+				p.rules.SetWorkspace(uriToFilePath(params.RootURI))
+			}
+		}
+
+	case "textDocument/didOpen":
+		var params struct {
+			TextDocument struct {
+				URI  string `json:"uri"`
+				Text string `json:"text"`
+			} `json:"textDocument"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil && strings.HasSuffix(params.TextDocument.URI, ".go") {
+			p.evaluateAndPublish(params.TextDocument.URI, []byte(params.TextDocument.Text))
+		}
+
+	case "textDocument/didChange":
+		var params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			ContentChanges []struct {
+				Text string `json:"text"`
+			} `json:"contentChanges"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil &&
+			strings.HasSuffix(params.TextDocument.URI, ".go") &&
+			len(params.ContentChanges) > 0 {
+			latestText := params.ContentChanges[len(params.ContentChanges)-1].Text
+			p.evaluateAndPublish(params.TextDocument.URI, []byte(latestText))
+		}
+
+	case "textDocument/didClose":
+		var params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			p.stateMu.Lock()
+			delete(p.goplsDiags, params.TextDocument.URI)
+			delete(p.archDiags, params.TextDocument.URI)
+			p.stateMu.Unlock()
+		}
+
+	case "textDocument/completion":
+		if len(msg.ID) > 0 {
+			var params struct {
+				TextDocument struct {
+					URI string `json:"uri"`
+				} `json:"textDocument"`
+			}
+			if json.Unmarshal(msg.Params, &params) == nil {
+				p.stateMu.Lock()
+				p.pendingComp[string(msg.ID)] = uriToFilePath(params.TextDocument.URI)
+				p.stateMu.Unlock()
+			}
+		}
+	}
+}
+
+func (p *LSPProxy) transformServerMessage(body []byte) ([]byte, bool) {
+	var msg lspEnvelope
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return body, false
+	}
+
+	if msg.Method == "" && len(msg.ID) > 0 {
+		idKey := string(msg.ID)
+
+		p.stateMu.Lock()
+		isInit := idKey == p.initReqID
+		if isInit {
+			p.initReqID = ""
+		}
+		compFile, isComp := p.pendingComp[idKey]
+		if isComp {
+			delete(p.pendingComp, idKey)
+		}
+		p.stateMu.Unlock()
+
+		if isInit && len(msg.Result) > 0 {
+			msg.Result = forceFullDocumentSync(msg.Result)
+			if patched, err := json.Marshal(msg); err == nil {
+				return patched, false
+			}
+		}
+
+		if isComp && len(msg.Result) > 0 {
+			msg.Result = p.filterCompletionResult(compFile, msg.Result)
+			if patched, err := json.Marshal(msg); err == nil {
+				return patched, false
+			}
+		}
+
+		return body, false
+	}
+
+	if msg.Method == "textDocument/publishDiagnostics" {
+		var params struct {
+			URI         string            `json:"uri"`
+			Diagnostics []json.RawMessage `json:"diagnostics"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil {
+			p.stateMu.Lock()
+			p.goplsDiags[params.URI] = slices.Clone(params.Diagnostics)
+			p.stateMu.Unlock()
+			p.publishMergedDiagnostics(params.URI)
+			return nil, true
+		}
+	}
+
+	return body, false
+}
+
+func (p *LSPProxy) evaluateAndPublish(uri string, content []byte) {
+	filePath := uriToFilePath(uri)
+	diags := CheckContent(p.rules.Workspace(), filePath, content, p.rules.Get())
+
+	p.stateMu.Lock()
+	p.archDiags[uri] = diags
+	p.stateMu.Unlock()
+
+	p.publishMergedDiagnostics(uri)
+}
+
+func (p *LSPProxy) publishMergedDiagnostics(uri string) {
+	p.stateMu.Lock()
+	base := slices.Clone(p.goplsDiags[uri])
+	custom := slices.Clone(p.archDiags[uri])
+	p.stateMu.Unlock()
+
+	merged := make([]json.RawMessage, 0, len(base)+len(custom))
+	merged = append(merged, base...)
+	for _, d := range custom {
+		raw, _ := json.Marshal(d)
+		merged = append(merged, raw)
+	}
+
+	notif := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/publishDiagnostics",
+		"params": map[string]any{
+			"uri":         uri,
+			"diagnostics": merged,
+		},
+	}
+	out, _ := json.Marshal(notif)
+	_ = writeLSPMessage(p.out, &p.toClientMu, out)
+}
+
+func (p *LSPProxy) filterCompletionResult(activeFile string, rawResult json.RawMessage) json.RawMessage {
+	rules := p.rules.Get()
+	if rules == nil || rules.ModulePath == "" {
+		return rawResult
+	}
+	wsRoot := p.rules.Workspace()
+
+	filterItems := func(items []map[string]any) []map[string]any {
+		kept := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			if candidatePkg := extractCandidateImportPath(item, rules.ModulePath); candidatePkg != "" {
+				if ok, _ := rules.EvaluateImport(wsRoot, activeFile, candidatePkg); !ok {
+					continue
+				}
+			}
+			kept = append(kept, item)
+		}
+		return kept
+	}
+
+	var listObj map[string]any
+	if err := json.Unmarshal(rawResult, &listObj); err == nil {
+		if rawItems, hasItems := listObj["items"]; hasItems {
+			itemsBytes, _ := json.Marshal(rawItems)
+			var items []map[string]any
+			if json.Unmarshal(itemsBytes, &items) == nil {
+				listObj["items"] = filterItems(items)
+				out, _ := json.Marshal(listObj)
+				return out
+			}
+		}
+		return rawResult
+	}
+
+	var items []map[string]any
+	if err := json.Unmarshal(rawResult, &items); err == nil {
+		out, _ := json.Marshal(filterItems(items))
+		return out
+	}
+
+	return rawResult
+}
+
+func forceFullDocumentSync(rawResult json.RawMessage) json.RawMessage {
+	var res map[string]any
+	if err := json.Unmarshal(rawResult, &res); err != nil {
+		return rawResult
+	}
+	caps, ok := res["capabilities"].(map[string]any)
+	if !ok {
+		return rawResult
+	}
+	switch syncVal := caps["textDocumentSync"].(type) {
+	case map[string]any:
+		syncVal["change"] = 1
+	case float64:
+		caps["textDocumentSync"] = 1
+	}
+	out, _ := json.Marshal(res)
+	return out
+}
+
+func uriToFilePath(rawURI string) string {
+	return uriToFilePathForOS(rawURI, runtime.GOOS)
+}
+
+func uriToFilePathForOS(rawURI, goos string) string {
+	u, err := url.Parse(rawURI)
+	if err != nil || u.Scheme != "file" {
+		return rawURI
+	}
+	p := u.Path
+	if goos == "windows" && len(p) > 2 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p)
+}
+
+func findRealGopls() (string, error) {
+	selfExe, _ := os.Executable()
+	home, _ := os.UserHomeDir()
+	return findRealGoplsWith(runtime.GOOS, os.Getenv("GOPLS_REAL_PATH"), selfExe, os.Getenv("PATH"), home)
+}
+
+func findRealGoplsWith(goos, customPath, selfExe, pathEnv, homeDir string) (string, error) {
+	if customPath != "" {
+		return customPath, nil
+	}
+
+	selfReal, _ := filepath.EvalSymlinks(selfExe)
+
+	binName := "gopls"
+	if goos == "windows" {
+		binName = "gopls.exe"
+	}
+
+	for _, dir := range filepath.SplitList(pathEnv) {
+		candidate := filepath.Join(dir, binName)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		candReal, _ := filepath.EvalSymlinks(candidate)
+		if selfReal != "" && candReal == selfReal {
+			continue
+		}
+		return candidate, nil
+	}
+
+	if homeDir != "" {
+		fallback := filepath.Join(homeDir, "go", "bin", binName)
+		if _, statErr := os.Stat(fallback); statErr == nil {
+			return fallback, nil
+		}
+	}
+
+	return "", fmt.Errorf("%w in PATH or GOPATH/bin", ErrGoplsNotFound)
+}
+
+func extractCandidateImportPath(item map[string]any, modulePath string) string {
+	if detail, ok := item["detail"].(string); ok {
+		clean := strings.Trim(strings.TrimSpace(detail), `"`)
+		if strings.HasPrefix(clean, modulePath) {
+			return clean
+		}
+	}
+
+	edits, ok := item["additionalTextEdits"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, rawEdit := range edits {
+		editMap, ok := rawEdit.(map[string]any)
+		if !ok {
+			continue
+		}
+		newText, _ := editMap["newText"].(string)
+		if _, afterOpenQuote, found := strings.Cut(newText, `"`+modulePath); found {
+			if suffix, _, closed := strings.Cut(afterOpenQuote, `"`); closed {
+				return modulePath + suffix
+			}
+		}
+	}
+	return ""
+}
+
+func readLSPMessage(r *bufio.Reader) ([]byte, error) {
+	contentLength := -1
+	headerSize := 0
+	for {
+		lineBytes, err := readLSPHeaderLine(r, maxLSPHeaderSize-headerSize)
+		if err != nil {
+			return nil, err
+		}
+		headerSize += len(lineBytes)
+		line := strings.TrimRight(string(lineBytes), "\r\n")
+		if line == "" {
+			break
+		}
+		key, val, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "Content-Length") {
+			rawLen := strings.TrimSpace(val)
+			n, convErr := strconv.Atoi(rawLen)
+			if convErr != nil {
+				return nil, fmt.Errorf("%w: invalid Content-Length %q: %w", ErrInvalidLSPHeader, rawLen, convErr)
+			}
+			if n < 0 || n > maxLSPMessageSize {
+				return nil, fmt.Errorf("%w: Content-Length %d exceeds supported range", ErrInvalidLSPHeader, n)
+			}
+			contentLength = n
+		}
+	}
+	if contentLength < 0 {
+		return nil, ErrMissingLength
+	}
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, fmt.Errorf("read LSP message body: %w", err)
+	}
+	return body, nil
+}
+
+func readLSPHeaderLine(r *bufio.Reader, maxSize int) ([]byte, error) {
+	var line []byte
+	for {
+		fragment, err := r.ReadSlice('\n')
+		if len(line)+len(fragment) > maxSize {
+			return nil, fmt.Errorf("%w: header exceeds %d bytes", ErrInvalidLSPHeader, maxLSPHeaderSize)
+		}
+		line = append(line, fragment...)
+		if err == nil {
+			return line, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
+	}
+}
+
+func writeLSPMessage(w io.Writer, mu *sync.Mutex, body []byte) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))
+	if _, err := io.WriteString(w, header); err != nil {
+		return fmt.Errorf("write LSP header: %w", err)
+	}
+	if _, err := w.Write(body); err != nil {
+		return fmt.Errorf("write LSP body: %w", err)
+	}
+	return nil
+}

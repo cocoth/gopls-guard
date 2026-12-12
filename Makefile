@@ -1,0 +1,46 @@
+.PHONY: all arch-check build help vet test-pkg test-fn cover cover-html fuzz clean
+
+PKG       ?= ./...
+FN        ?= .
+FUZZ      ?= Fuzz
+FUZZ_TIME ?= 10s
+COVER_OUT := cover.out
+
+arch-check:
+	gops-guard -check
+
+build: ## build binary executable (gopls-guard) with optimizations and no debug info
+	@echo "Building the project..."
+	mkdir -p build
+	go build -ldflags="-s -w -buildid=" -trimpath -o build/gopls-guard .
+
+help: ## Show this help message
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
+		awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-14s\033[0m %s\n", $$1, $$2}'
+
+vet: ## Run go vet on all packages (PKG=...)
+	go vet $(PKG)
+	@go list -f '{{join .Imports "\n"}}' $(PKG) | xargs go vet
+
+test-pkg: ## Run tests for a specific package (PKG=...)
+	go test -race -v -shuffle=on -count=1 $(PKG)
+
+test-fn: ## Run tests for a specific function (FN=TestFunctionName) in a package (PKG=...)
+	go test -race -v -count=1 -run "$(FN)" $(PKG)
+
+cover: ## Run tests and generate coverage report (PKG=...)
+	@go test -coverprofile=$(COVER_OUT) $(PKG) && \
+	go tool cover -func=$(COVER_OUT) && \
+	rm -f $(COVER_OUT)
+
+cover-html: ## Run tests and generate HTML coverage report (PKG=...)
+	@go test -coverprofile=$(COVER_OUT) $(PKG) && \
+	go tool cover -html=$(COVER_OUT) && \
+	rm -f $(COVER_OUT)
+
+fuzz: ## Run fuzz testing on a specific function (FUZZ=FuzzFunctionName) in a package (PKG=...) for a specified duration (FUZZ_TIME=10s)
+	go test -fuzz="$(FUZZ)" -fuzztime=$(FUZZ_TIME) $(PKG)
+
+clean: ## Clean up generated files
+	rm -rf build/
+	rm -f $(COVER_OUT) *.test

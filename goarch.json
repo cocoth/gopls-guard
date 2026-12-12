@@ -1,0 +1,21 @@
+{
+    "modulesDir": "internal/modules",
+    "publicSubpackages": [
+        "contract"
+    ],
+    "layerRules": [
+        {
+            "name": "pure-core-layers",
+            "files": [
+                "internal/modules/*/domain/**",
+                "internal/modules/*/app/**"
+            ],
+            "denyPrefixes": [
+                "gorm.io/",
+                "github.com/gin-gonic/gin",
+                "github.com/cocoth/go-utils/"
+            ],
+            "message": "Layer inti (domain/app) dilarang mengimpor library eksternal"
+        }
+    ]
+}
