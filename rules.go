@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ type RuleStore struct {
 	mu            sync.RWMutex
 	workspaceRoot string
 	lastModTime   time.Time
+	lastContent   [32]byte
 	cfg           *RuleConfig
 }
 
@@ -49,6 +51,8 @@ func (s *RuleStore) SetWorkspace(root string) {
 	s.mu.Lock()
 	s.workspaceRoot = root
 	s.lastModTime = time.Time{}
+	s.lastContent = [32]byte{}
+	s.cfg = nil
 	s.mu.Unlock()
 }
 
@@ -60,6 +64,14 @@ func (s *RuleStore) Workspace() string {
 
 // Load reads and caches goarch.json from the workspace root, returning sentinel errors on failure.
 func (s *RuleStore) Load() (*RuleConfig, error) {
+	return s.load(false)
+}
+
+func (s *RuleStore) Reload() (*RuleConfig, error) {
+	return s.load(true)
+}
+
+func (s *RuleStore) load(force bool) (*RuleConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -82,13 +94,18 @@ func (s *RuleStore) Load() (*RuleConfig, error) {
 		return nil, fmt.Errorf("%w: stat goarch.json: %w", ErrInvalidConfig, err)
 	}
 
-	if s.cfg != nil && info.ModTime().Equal(s.lastModTime) {
+	if !force && s.cfg != nil && info.ModTime().Equal(s.lastModTime) {
 		return s.cfg, nil
 	}
 
 	raw, err := root.ReadFile("goarch.json")
 	if err != nil {
 		return nil, fmt.Errorf("%w: read goarch.json: %w", ErrInvalidConfig, err)
+	}
+	contentHash := sha256.Sum256(raw)
+	if s.cfg != nil && contentHash == s.lastContent {
+		s.lastModTime = info.ModTime()
+		return s.cfg, nil
 	}
 
 	var parsed RuleConfig
@@ -108,6 +125,7 @@ func (s *RuleStore) Load() (*RuleConfig, error) {
 
 	s.cfg = &parsed
 	s.lastModTime = info.ModTime()
+	s.lastContent = contentHash
 	return s.cfg, nil
 }
 

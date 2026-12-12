@@ -8,7 +8,7 @@ import (
 
 var version = "dev"
 
-var helpMessage = `Usage: gops-guard [options]
+var helpMessage = `Usage: gopls-guard [options]
 Options:
   -h, --help     Show this help message
   -version       Show version information
@@ -22,7 +22,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stdout, helpMessage)
 			return 0
 		case "-version", "--version":
-			_, _ = fmt.Fprintln(stdout, "gops-guard", version)
+			_, _ = fmt.Fprintln(stdout, "gopls-guard", version)
 			return 0
 		case "-check", "--check":
 			wd, err := os.Getwd()

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 type failWriter struct {
@@ -230,6 +233,77 @@ func TestProxyTransformAndFiltering(t *testing.T) {
 	}
 	if raw, skip := proxy.transformServerMessage([]byte(`{"jsonrpc":"2.0","method":"window/logMessage","params":{}}`)); skip || !strings.Contains(string(raw), "window/logMessage") {
 		t.Fatalf("expected unrelated notification passthrough")
+	}
+}
+
+func TestGoarchConfigSaveRechecksOpenDocuments(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "goarch.json")
+	initialConfig := `{"modulePath":"example.com/app","modulesDir":"internal/modules","layerRules":[{"name":"deny-fmt","files":["internal/modules/*/domain/**"],"denyPrefixes":["fmt"],"message":"fmt is forbidden"}]}`
+	if err := os.WriteFile(configPath, []byte(initialConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configInfo, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	filePath := filepath.Join(dir, "internal", "modules", "auth", "domain", "entity.go")
+	uri := "file://" + filepath.ToSlash(filePath)
+	var out bytes.Buffer
+	proxy := NewLSPProxy(NewRuleStore(dir), nil, &out, io.Discard)
+	proxy.setOpenDocument(uri, []byte("package domain\nimport \"fmt\"\n"))
+	proxy.stateMu.Lock()
+	initialDiagnostics := len(proxy.archDiags[uri])
+	proxy.stateMu.Unlock()
+	if initialDiagnostics != 1 {
+		t.Fatalf("expected one initial architecture diagnostic, got %d", initialDiagnostics)
+	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := watcher.Add(dir); err != nil {
+		_ = watcher.Close()
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		proxy.watchGoarchConfig(watcher, stop, dir)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-watchDone
+		_ = watcher.Close()
+	})
+
+	updatedConfig := `{"modulePath":"example.com/app","modulesDir":"internal/modules","layerRules":[]}`
+	if err := os.WriteFile(configPath, []byte(updatedConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(configPath, configInfo.ModTime(), configInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	for {
+		proxy.stateMu.Lock()
+		remaining := len(proxy.archDiags[uri])
+		proxy.stateMu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-timeout.C:
+			t.Fatal("saving goarch.json did not re-evaluate the open Go document")
+		}
 	}
 }
 

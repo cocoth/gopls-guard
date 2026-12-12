@@ -14,8 +14,8 @@ func TestRunCLI(t *testing.T) {
 	if code := run([]string{"-version"}, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("expected exit code 0 for -version, got %d", code)
 	}
-	if !strings.Contains(out.String(), "gops-guard") {
-		t.Fatalf("unexpected version output: %q", out.String())
+	if got, want := out.String(), "gopls-guard "+version+"\n"; got != want {
+		t.Fatalf("unexpected version output: got %q, want %q", got, want)
 	}
 
 	// 2. -check sukses

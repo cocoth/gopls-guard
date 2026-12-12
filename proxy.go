@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 var (
@@ -49,6 +52,10 @@ type LSPProxy struct {
 	pendingComp map[string]string
 	goplsDiags  map[string][]json.RawMessage
 	archDiags   map[string][]Diagnostic
+	openDocs    map[string][]byte
+	docVersions map[string]uint64
+	nextVersion uint64
+	workspaceCh chan struct{}
 }
 
 func NewLSPProxy(rules *RuleStore, in io.Reader, out, errOut io.Writer) *LSPProxy {
@@ -69,6 +76,9 @@ func NewLSPProxy(rules *RuleStore, in io.Reader, out, errOut io.Writer) *LSPProx
 		pendingComp: make(map[string]string),
 		goplsDiags:  make(map[string][]json.RawMessage),
 		archDiags:   make(map[string][]Diagnostic),
+		openDocs:    make(map[string][]byte),
+		docVersions: make(map[string]uint64),
+		workspaceCh: make(chan struct{}, 1),
 	}
 }
 
@@ -76,6 +86,18 @@ func (p *LSPProxy) Run(args []string) error {
 	realGopls, err := findRealGopls()
 	if err != nil {
 		return err
+	}
+
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return fmt.Errorf("create goarch.json watcher: %w", err)
+	}
+	defer watcher.Close()
+	watchedRoot := p.rules.Workspace()
+	if watchedRoot != "" {
+		if err := watcher.Add(watchedRoot); err != nil {
+			return fmt.Errorf("watch workspace %q: %w", watchedRoot, err)
+		}
 	}
 
 	cmd := exec.Command(realGopls, args...)
@@ -93,6 +115,17 @@ func (p *LSPProxy) Run(args []string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start gopls (%s): %w", realGopls, err)
 	}
+
+	watchStop := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		p.watchGoarchConfig(watcher, watchStop, watchedRoot)
+	}()
+	defer func() {
+		close(watchStop)
+		<-watchDone
+	}()
 
 	errCh := make(chan error, 2)
 
@@ -164,9 +197,9 @@ func (p *LSPProxy) inspectClientMessage(body []byte) {
 		}
 		if json.Unmarshal(msg.Params, &params) == nil {
 			if len(params.WorkspaceFolders) > 0 && params.WorkspaceFolders[0].URI != "" {
-				p.rules.SetWorkspace(uriToFilePath(params.WorkspaceFolders[0].URI))
+				p.setWorkspace(uriToFilePath(params.WorkspaceFolders[0].URI))
 			} else if params.RootURI != "" {
-				p.rules.SetWorkspace(uriToFilePath(params.RootURI))
+				p.setWorkspace(uriToFilePath(params.RootURI))
 			}
 		}
 
@@ -178,7 +211,7 @@ func (p *LSPProxy) inspectClientMessage(body []byte) {
 			} `json:"textDocument"`
 		}
 		if json.Unmarshal(msg.Params, &params) == nil && strings.HasSuffix(params.TextDocument.URI, ".go") {
-			p.evaluateAndPublish(params.TextDocument.URI, []byte(params.TextDocument.Text))
+			p.setOpenDocument(params.TextDocument.URI, []byte(params.TextDocument.Text))
 		}
 
 	case "textDocument/didChange":
@@ -194,7 +227,7 @@ func (p *LSPProxy) inspectClientMessage(body []byte) {
 			strings.HasSuffix(params.TextDocument.URI, ".go") &&
 			len(params.ContentChanges) > 0 {
 			latestText := params.ContentChanges[len(params.ContentChanges)-1].Text
-			p.evaluateAndPublish(params.TextDocument.URI, []byte(latestText))
+			p.setOpenDocument(params.TextDocument.URI, []byte(latestText))
 		}
 
 	case "textDocument/didClose":
@@ -205,6 +238,8 @@ func (p *LSPProxy) inspectClientMessage(body []byte) {
 		}
 		if json.Unmarshal(msg.Params, &params) == nil {
 			p.stateMu.Lock()
+			delete(p.openDocs, params.TextDocument.URI)
+			delete(p.docVersions, params.TextDocument.URI)
 			delete(p.goplsDiags, params.TextDocument.URI)
 			delete(p.archDiags, params.TextDocument.URI)
 			p.stateMu.Unlock()
@@ -281,14 +316,150 @@ func (p *LSPProxy) transformServerMessage(body []byte) ([]byte, bool) {
 }
 
 func (p *LSPProxy) evaluateAndPublish(uri string, content []byte) {
+	p.stateMu.Lock()
+	p.nextVersion++
+	version := p.nextVersion
+	p.openDocs[uri] = slices.Clone(content)
+	p.docVersions[uri] = version
+	p.stateMu.Unlock()
+
+	p.evaluateAndPublishVersion(uri, content, version)
+}
+
+func (p *LSPProxy) evaluateAndPublishVersion(uri string, content []byte, version uint64) {
 	filePath := uriToFilePath(uri)
 	diags := CheckContent(p.rules.Workspace(), filePath, content, p.rules.Get())
 
 	p.stateMu.Lock()
+	if p.docVersions[uri] != version {
+		p.stateMu.Unlock()
+		return
+	}
 	p.archDiags[uri] = diags
 	p.stateMu.Unlock()
 
 	p.publishMergedDiagnostics(uri)
+}
+
+func (p *LSPProxy) setOpenDocument(uri string, content []byte) {
+	p.evaluateAndPublish(uri, content)
+}
+
+func (p *LSPProxy) setWorkspace(root string) {
+	if p.rules == nil {
+		return
+	}
+	if root == "" || root == p.rules.Workspace() {
+		return
+	}
+	p.rules.SetWorkspace(root)
+	select {
+	case p.workspaceCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *LSPProxy) reevaluateOpenDocuments() {
+	type document struct {
+		uri     string
+		content []byte
+		version uint64
+	}
+
+	p.stateMu.Lock()
+	documents := make([]document, 0, len(p.openDocs))
+	for uri, content := range p.openDocs {
+		documents = append(documents, document{
+			uri:     uri,
+			content: slices.Clone(content),
+			version: p.docVersions[uri],
+		})
+	}
+	p.stateMu.Unlock()
+
+	for _, doc := range documents {
+		p.evaluateAndPublishVersion(doc.uri, doc.content, doc.version)
+	}
+}
+
+func (p *LSPProxy) applyConfigChange() {
+	_, err := p.rules.Reload()
+	if err != nil && !errors.Is(err, ErrConfigNotFound) {
+		fmt.Fprintf(p.errOut, "[gops-guard] reload goarch.json: %v\n", err)
+	}
+	if err == nil || errors.Is(err, ErrConfigNotFound) {
+		p.reevaluateOpenDocuments()
+	}
+}
+
+func (p *LSPProxy) watchGoarchConfig(watcher *fsnotify.Watcher, stop <-chan struct{}, watchedRoot string) {
+	updateWatchedRoot := func() {
+		root := p.rules.Workspace()
+		if root == "" || root == watchedRoot {
+			return
+		}
+		if watchedRoot != "" {
+			_ = watcher.Remove(watchedRoot)
+			watchedRoot = ""
+		}
+		if err := watcher.Add(root); err != nil {
+			fmt.Fprintf(p.errOut, "[gops-guard] watch workspace %q: %v\n", root, err)
+			return
+		}
+		watchedRoot = root
+	}
+	updateWatchedRoot()
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	resetTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(50 * time.Millisecond)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(50 * time.Millisecond)
+		}
+		timerC = timer.C
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-p.workspaceCh:
+			updateWatchedRoot()
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			configPath := filepath.Join(p.rules.Workspace(), "goarch.json")
+			if filepath.Clean(event.Name) != filepath.Clean(configPath) ||
+				event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Remove|fsnotify.Chmod) == 0 {
+				continue
+			}
+			resetTimer()
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			fmt.Fprintf(p.errOut, "[gops-guard] workspace watcher: %v\n", err)
+		case <-timerC:
+			timerC = nil
+			timer.Stop()
+			timer = nil
+			p.applyConfigChange()
+		}
+	}
 }
 
 func (p *LSPProxy) publishMergedDiagnostics(uri string) {

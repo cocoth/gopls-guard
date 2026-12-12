@@ -33,6 +33,7 @@ jobs:
           GOOS=linux   GOARCH=arm64 OUT=build/gopls-guard-linux-arm64       make build
           GOOS=darwin  GOARCH=arm64 OUT=build/gopls-guard-darwin-arm64      make build
           GOOS=windows GOARCH=amd64 OUT=build/gopls-guard-windows-amd64.exe make build
+          OUT=build/gopls-guard-linux-amd64 make version-check
           cd build && sha256sum * > checksums.txt
 
       - name: Publish GitHub Release

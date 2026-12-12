@@ -1,4 +1,4 @@
-.PHONY: all arch-check build help vet test-pkg test-fn cover cover-html fuzz clean
+.PHONY: all arch-check build version-check help vet test-pkg test-fn cover cover-html fuzz clean
 
 PKG       ?= ./...
 FN        ?= .
@@ -15,6 +15,14 @@ build: ## build binary executable (gopls-guard) with optimizations and no debug 
 	@echo "Building $(OUT) ($(VERSION))..."
 	@mkdir -p $(dir $(OUT))
 	go build -ldflags="-s -w -buildid= -X main.version=$(VERSION)" -trimpath -o $(OUT) .
+
+version-check: ## Verify the built binary reports VERSION
+	@expected="gopls-guard $(VERSION)"; \
+	actual="$$($(OUT) --version)"; \
+	if [ "$$actual" != "$$expected" ]; then \
+		echo "version mismatch: got '$$actual', want '$$expected'" >&2; \
+		exit 1; \
+	fi
 
 help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
