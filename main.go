@@ -8,9 +8,23 @@ import (
 
 var version = "dev"
 
+var helpMessage = `Usage: gops-guard [options]
+Options:
+  -h, --help     Show this help message
+  -version       Show version information
+  -check         Check the current workspace for rule violations
+`
+
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		_, _ = fmt.Fprintln(stdout, helpMessage)
+		return 0
+	}
 	if len(args) > 0 {
 		switch args[0] {
+		case "-h", "--help":
+			_, _ = fmt.Fprintln(stdout, helpMessage)
+			return 0
 		case "-version", "--version":
 			_, _ = fmt.Fprintln(stdout, "gops-guard", version)
 			return 0

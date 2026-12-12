@@ -5,14 +5,16 @@ FN        ?= .
 FUZZ      ?= Fuzz
 FUZZ_TIME ?= 10s
 COVER_OUT := cover.out
+OUT       ?= build/gopls-guard
+VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 
-arch-check:
-	gops-guard -check
+arch-check: ## Check architecture rules
+	go run . -check
 
 build: ## build binary executable (gopls-guard) with optimizations and no debug info
-	@echo "Building the project..."
-	mkdir -p build
-	go build -ldflags="-s -w -buildid=" -trimpath -o build/gopls-guard .
+	@echo "Building $(OUT) ($(VERSION))..."
+	@mkdir -p $(dir $(OUT))
+	go build -ldflags="-s -w -buildid= -X main.version=$(VERSION)" -trimpath -o $(OUT) .
 
 help: ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
