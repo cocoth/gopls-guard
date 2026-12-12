@@ -180,3 +180,7 @@ Additional Makefile targets include `test-fn`, `cover`, `cover-html`, `fuzz`, an
 ## Releases
 
 The GitHub Actions workflow runs on version tags matching `vMAJOR.MINOR.PATCH`. It runs `make vet` and the race-enabled tests, cross-compiles the release binaries with the tag embedded as the version, verifies the Linux amd64 binary reports that version, generates checksums, and publishes the assets as a GitHub Release.
+
+## License
+
+This project is licensed under the Apache License, Version 2.0. See the [`LICENSE`](./LICENSE) file for the full license text.
