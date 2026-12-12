@@ -39,7 +39,7 @@ var _ = entity.User{}
 	if len(diags) != 1 {
 		t.Fatalf("expected 1 diagnostic, got %d (%+v)", len(diags), diags)
 	}
-	if diags[0].Source != "gops-guard" || diags[0].Severity != 1 {
+	if diags[0].Source != "gopls-guard" || diags[0].Severity != 1 {
 		t.Fatalf("unexpected diagnostic metadata: %+v", diags[0])
 	}
 }

@@ -13,9 +13,9 @@ import (
 )
 
 var (
-	ErrWorkspaceRequired = errors.New("gops-guard: workspace root is required")
-	ErrConfigNotFound    = errors.New("gops-guard: goarch.json not found")
-	ErrInvalidConfig     = errors.New("gops-guard: invalid goarch.json configuration")
+	ErrWorkspaceRequired = errors.New("gopls-guard: workspace root is required")
+	ErrConfigNotFound    = errors.New("gopls-guard: goarch.json not found")
+	ErrInvalidConfig     = errors.New("gopls-guard: invalid goarch.json configuration")
 )
 
 type LayerRule struct {
@@ -134,7 +134,7 @@ func (s *RuleStore) Get() *RuleConfig {
 	cfg, err := s.Load()
 	if err != nil {
 		if !errors.Is(err, ErrConfigNotFound) && !errors.Is(err, ErrWorkspaceRequired) {
-			fmt.Fprintf(os.Stderr, "[gops-guard] %v\n", err)
+			fmt.Fprintf(os.Stderr, "[gopls-guard] %v\n", err)
 		}
 		s.mu.RLock()
 		cached := s.cfg

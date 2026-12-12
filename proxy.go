@@ -21,9 +21,9 @@ import (
 )
 
 var (
-	ErrGoplsNotFound    = errors.New("gops-guard: underlying gopls binary not found")
-	ErrInvalidLSPHeader = errors.New("gops-guard: invalid LSP message header")
-	ErrMissingLength    = errors.New("gops-guard: missing Content-Length header")
+	ErrGoplsNotFound    = errors.New("gopls-guard: underlying gopls binary not found")
+	ErrInvalidLSPHeader = errors.New("gopls-guard: invalid LSP message header")
+	ErrMissingLength    = errors.New("gopls-guard: missing Content-Length header")
 )
 
 const (
@@ -385,7 +385,7 @@ func (p *LSPProxy) reevaluateOpenDocuments() {
 func (p *LSPProxy) applyConfigChange() {
 	_, err := p.rules.Reload()
 	if err != nil && !errors.Is(err, ErrConfigNotFound) {
-		fmt.Fprintf(p.errOut, "[gops-guard] reload goarch.json: %v\n", err)
+		fmt.Fprintf(p.errOut, "[gopls-guard] reload goarch.json: %v\n", err)
 	}
 	if err == nil || errors.Is(err, ErrConfigNotFound) {
 		p.reevaluateOpenDocuments()
@@ -403,7 +403,7 @@ func (p *LSPProxy) watchGoarchConfig(watcher *fsnotify.Watcher, stop <-chan stru
 			watchedRoot = ""
 		}
 		if err := watcher.Add(root); err != nil {
-			fmt.Fprintf(p.errOut, "[gops-guard] watch workspace %q: %v\n", root, err)
+			fmt.Fprintf(p.errOut, "[gopls-guard] watch workspace %q: %v\n", root, err)
 			return
 		}
 		watchedRoot = root
@@ -452,7 +452,7 @@ func (p *LSPProxy) watchGoarchConfig(watcher *fsnotify.Watcher, stop <-chan stru
 			if !ok {
 				return
 			}
-			fmt.Fprintf(p.errOut, "[gops-guard] workspace watcher: %v\n", err)
+			fmt.Fprintf(p.errOut, "[gopls-guard] workspace watcher: %v\n", err)
 		case <-timerC:
 			timerC = nil
 			timer.Stop()

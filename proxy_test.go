@@ -308,7 +308,7 @@ func TestGoarchConfigSaveRechecksOpenDocuments(t *testing.T) {
 }
 
 func TestLSPProxy_EndToEndWithFakeGopls(t *testing.T) {
-	if os.Getenv("GOPS_GUARD_FAKE_GOPLS") == "1" {
+	if os.Getenv("GOPLS_GUARD_FAKE_GOPLS") == "1" {
 		runFakeGoplsProcess()
 		return
 	}
@@ -328,7 +328,7 @@ func TestLSPProxy_EndToEndWithFakeGopls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GOPLS_REAL_PATH", selfExe)
-	t.Setenv("GOPS_GUARD_FAKE_GOPLS", "1")
+	t.Setenv("GOPLS_GUARD_FAKE_GOPLS", "1")
 
 	fileURI := "file://" + filepath.Join(dir, "internal", "modules", "provisioning", "app", "handler.go")
 
@@ -374,8 +374,8 @@ func TestLSPProxy_EndToEndWithFakeGopls(t *testing.T) {
 	}
 
 	outStr := clientOut.String()
-	if !strings.Contains(outStr, `"source":"gops-guard"`) {
-		t.Fatalf("expected merged gops-guard diagnostic in output, got %s", outStr)
+	if !strings.Contains(outStr, `"source":"gopls-guard"`) {
+		t.Fatalf("expected merged gopls-guard diagnostic in output, got %s", outStr)
 	}
 	if !strings.Contains(outStr, `"source":"gopls"`) {
 		t.Fatalf("expected merged gopls diagnostic in output, got %s", outStr)
@@ -397,14 +397,14 @@ func TestLSPProxy_EndToEndWithFakeGopls(t *testing.T) {
 
 	// Write error saat meneruskan dari server ke client & saat server menutup stdin lebih awal
 	t.Setenv("GOPLS_REAL_PATH", selfExe)
-	t.Setenv("GOPS_GUARD_FAKE_GOPLS", "1")
-	t.Setenv("GOPS_GUARD_FAKE_EXIT_EARLY", "1")
+	t.Setenv("GOPLS_GUARD_FAKE_GOPLS", "1")
+	t.Setenv("GOPLS_GUARD_FAKE_EXIT_EARLY", "1")
 	in1 := bytes.NewReader(frameLSP(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}))
 	_ = NewLSPProxy(NewRuleStore(""), in1, &failWriter{failAfter: 0}, io.Discard).Run(nil)
 }
 
 func runFakeGoplsProcess() {
-	if os.Getenv("GOPS_GUARD_FAKE_EXIT_EARLY") == "1" {
+	if os.Getenv("GOPLS_GUARD_FAKE_EXIT_EARLY") == "1" {
 		_ = os.Stdin.Close()
 		var mu sync.Mutex
 		_ = writeLSPMessage(os.Stdout, &mu, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))

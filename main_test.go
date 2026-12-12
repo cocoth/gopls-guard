@@ -56,7 +56,7 @@ func TestRunCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GOPLS_REAL_PATH", selfExe)
-	t.Setenv("GOPS_GUARD_FAKE_GOPLS", "1")
+	t.Setenv("GOPLS_GUARD_FAKE_GOPLS", "1")
 
 	if code := run(nil, strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("expected exit code 0 on clean EOF proxy run, got %d (%s)", code, errOut.String())
@@ -64,7 +64,7 @@ func TestRunCLI(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	if os.Getenv("GOPS_GUARD_FAKE_GOPLS") == "1" {
+	if os.Getenv("GOPLS_GUARD_FAKE_GOPLS") == "1" {
 		runFakeGoplsProcess()
 		os.Exit(0)
 	}

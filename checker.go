@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	ErrArchitectureViolation = errors.New("gops-guard: architecture boundary violation")
+	ErrArchitectureViolation = errors.New("gopls-guard: architecture boundary violation")
 )
 
 type lspPosition struct {
@@ -60,7 +60,7 @@ func CheckContent(workspaceRoot, filePath string, src []byte, rules *RuleConfig)
 				End:   lspPosition{Line: max(0, end.Line-1), Character: max(0, end.Column-1)},
 			},
 			Severity: 1,
-			Source:   "gops-guard",
+			Source:   "gopls-guard",
 			Message:  reason,
 		})
 	}

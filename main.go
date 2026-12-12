@@ -27,7 +27,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		case "-check", "--check":
 			wd, err := os.Getwd()
 			if err != nil {
-				_, _ = fmt.Fprintf(stderr, "gops-guard: resolve working directory: %v\n", err)
+				_, _ = fmt.Fprintf(stderr, "gopls-guard: resolve working directory: %v\n", err)
 				return 1
 			}
 			if err := RunCLICheck(wd); err != nil {
