@@ -16,10 +16,6 @@ Options:
 `
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stdout, helpMessage)
-		return 0
-	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "-h", "--help":
