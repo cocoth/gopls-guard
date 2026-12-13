@@ -21,9 +21,12 @@ import (
 )
 
 var (
-	ErrGoplsNotFound    = errors.New("gopls-guard: underlying gopls binary not found")
+	// ErrGoplsNotFound indicates that no underlying gopls executable was found.
+	ErrGoplsNotFound = errors.New("gopls-guard: underlying gopls binary not found")
+	// ErrInvalidLSPHeader indicates that an LSP message header is malformed or too large.
 	ErrInvalidLSPHeader = errors.New("gopls-guard: invalid LSP message header")
-	ErrMissingLength    = errors.New("gopls-guard: missing Content-Length header")
+	// ErrMissingLength indicates that an LSP message has no Content-Length header.
+	ErrMissingLength = errors.New("gopls-guard: missing Content-Length header")
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 	maxLSPMessageSize = 64 * 1024 * 1024
 )
 
+// lspEnvelope contains the JSON-RPC fields inspected by the proxy.
 type lspEnvelope struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -40,6 +44,8 @@ type lspEnvelope struct {
 	Error   json.RawMessage `json:"error,omitempty"`
 }
 
+// LSPProxy forwards LSP messages between an editor and gopls while applying
+// workspace architecture rules.
 type LSPProxy struct {
 	rules       *RuleStore
 	in          io.Reader
@@ -58,6 +64,10 @@ type LSPProxy struct {
 	workspaceCh chan struct{}
 }
 
+// NewLSPProxy creates an LSP proxy using rules and the supplied message streams.
+//
+// A nil input, output, or error writer defaults to the corresponding standard
+// stream. rules should be a non-nil RuleStore.
 func NewLSPProxy(rules *RuleStore, in io.Reader, out, errOut io.Writer) *LSPProxy {
 	if in == nil {
 		in = os.Stdin
@@ -82,6 +92,11 @@ func NewLSPProxy(rules *RuleStore, in io.Reader, out, errOut io.Writer) *LSPProx
 	}
 }
 
+// Run starts the underlying gopls process and forwards LSP traffic until either
+// side closes its stream. args are passed to the gopls executable.
+//
+// The workspace's goarch.json is watched while the proxy is running so saved
+// rule changes can be applied without restarting gopls.
 func (p *LSPProxy) Run(args []string) error {
 	realGopls, err := findRealGopls()
 	if err != nil {
@@ -176,6 +191,7 @@ func (p *LSPProxy) Run(args []string) error {
 	return cmd.Wait()
 }
 
+// inspectClientMessage records workspace and document state from client messages.
 func (p *LSPProxy) inspectClientMessage(body []byte) {
 	var msg lspEnvelope
 	if err := json.Unmarshal(body, &msg); err != nil {
@@ -261,6 +277,9 @@ func (p *LSPProxy) inspectClientMessage(body []byte) {
 	}
 }
 
+// transformServerMessage adjusts gopls responses and merges its diagnostics
+// with architecture diagnostics. The second result is true when the proxy has
+// handled or suppressed the message and it should not be forwarded.
 func (p *LSPProxy) transformServerMessage(body []byte) ([]byte, bool) {
 	var msg lspEnvelope
 	if err := json.Unmarshal(body, &msg); err != nil {
@@ -315,6 +334,8 @@ func (p *LSPProxy) transformServerMessage(body []byte) ([]byte, bool) {
 	return body, false
 }
 
+// evaluateAndPublish records an open document, evaluates its imports, and
+// publishes the merged diagnostics for its URI.
 func (p *LSPProxy) evaluateAndPublish(uri string, content []byte) {
 	p.stateMu.Lock()
 	p.nextVersion++
@@ -326,6 +347,8 @@ func (p *LSPProxy) evaluateAndPublish(uri string, content []byte) {
 	p.evaluateAndPublishVersion(uri, content, version)
 }
 
+// evaluateAndPublishVersion publishes diagnostics only if version is still the
+// current version of the open document.
 func (p *LSPProxy) evaluateAndPublishVersion(uri string, content []byte, version uint64) {
 	filePath := uriToFilePath(uri)
 	diags := CheckContent(p.rules.Workspace(), filePath, content, p.rules.Get())
@@ -341,10 +364,12 @@ func (p *LSPProxy) evaluateAndPublishVersion(uri string, content []byte, version
 	p.publishMergedDiagnostics(uri)
 }
 
+// setOpenDocument stores the latest text for an open Go document and checks it.
 func (p *LSPProxy) setOpenDocument(uri string, content []byte) {
 	p.evaluateAndPublish(uri, content)
 }
 
+// setWorkspace changes the rule store's root and notifies the config watcher.
 func (p *LSPProxy) setWorkspace(root string) {
 	if p.rules == nil {
 		return
@@ -359,6 +384,7 @@ func (p *LSPProxy) setWorkspace(root string) {
 	}
 }
 
+// reevaluateOpenDocuments checks every open document using the active rules.
 func (p *LSPProxy) reevaluateOpenDocuments() {
 	type document struct {
 		uri     string
@@ -382,6 +408,8 @@ func (p *LSPProxy) reevaluateOpenDocuments() {
 	}
 }
 
+// applyConfigChange reloads goarch.json and rechecks open documents when the
+// configuration is valid or has been removed.
 func (p *LSPProxy) applyConfigChange() {
 	_, err := p.rules.Reload()
 	if err != nil && !errors.Is(err, ErrConfigNotFound) {
@@ -392,6 +420,8 @@ func (p *LSPProxy) applyConfigChange() {
 	}
 }
 
+// watchGoarchConfig watches the workspace directory and debounces config-file
+// events before reloading rules.
 func (p *LSPProxy) watchGoarchConfig(watcher *fsnotify.Watcher, stop <-chan struct{}, watchedRoot string) {
 	updateWatchedRoot := func() {
 		root := p.rules.Workspace()
@@ -462,6 +492,8 @@ func (p *LSPProxy) watchGoarchConfig(watcher *fsnotify.Watcher, stop <-chan stru
 	}
 }
 
+// publishMergedDiagnostics sends the stored gopls and architecture diagnostics
+// for uri to the LSP client.
 func (p *LSPProxy) publishMergedDiagnostics(uri string) {
 	p.stateMu.Lock()
 	base := slices.Clone(p.goplsDiags[uri])
@@ -487,6 +519,8 @@ func (p *LSPProxy) publishMergedDiagnostics(uri string) {
 	_ = writeLSPMessage(p.out, &p.toClientMu, out)
 }
 
+// filterCompletionResult removes completion items that would import packages
+// forbidden by the active architecture rules.
 func (p *LSPProxy) filterCompletionResult(activeFile string, rawResult json.RawMessage) json.RawMessage {
 	rules := p.rules.Get()
 	if rules == nil || rules.ModulePath == "" {
@@ -530,6 +564,7 @@ func (p *LSPProxy) filterCompletionResult(activeFile string, rawResult json.RawM
 	return rawResult
 }
 
+// forceFullDocumentSync changes the server capability to full document sync.
 func forceFullDocumentSync(rawResult json.RawMessage) json.RawMessage {
 	var res map[string]any
 	if err := json.Unmarshal(rawResult, &res); err != nil {
@@ -549,10 +584,13 @@ func forceFullDocumentSync(rawResult json.RawMessage) json.RawMessage {
 	return out
 }
 
+// uriToFilePath converts a file URI to a path for the current operating system.
+// Non-file URIs are returned unchanged.
 func uriToFilePath(rawURI string) string {
 	return uriToFilePathForOS(rawURI, runtime.GOOS)
 }
 
+// uriToFilePathForOS converts a file URI using the path conventions of goos.
 func uriToFilePathForOS(rawURI, goos string) string {
 	u, err := url.Parse(rawURI)
 	if err != nil || u.Scheme != "file" {
@@ -565,12 +603,15 @@ func uriToFilePathForOS(rawURI, goos string) string {
 	return filepath.FromSlash(p)
 }
 
+// findRealGopls locates the gopls executable that the proxy should launch.
 func findRealGopls() (string, error) {
 	selfExe, _ := os.Executable()
 	home, _ := os.UserHomeDir()
 	return findRealGoplsWith(runtime.GOOS, os.Getenv("GOPLS_REAL_PATH"), selfExe, os.Getenv("PATH"), home)
 }
 
+// findRealGoplsWith searches customPath, pathEnv, and the Go bin directory for
+// gopls, skipping selfExe to prevent the proxy from launching itself.
 func findRealGoplsWith(goos, customPath, selfExe, pathEnv, homeDir string) (string, error) {
 	if customPath != "" {
 		return customPath, nil
@@ -606,6 +647,8 @@ func findRealGoplsWith(goos, customPath, selfExe, pathEnv, homeDir string) (stri
 	return "", fmt.Errorf("%w in PATH or GOPATH/bin", ErrGoplsNotFound)
 }
 
+// extractCandidateImportPath finds a module import path exposed by a completion
+// item's detail or additional text edits.
 func extractCandidateImportPath(item map[string]any, modulePath string) string {
 	if detail, ok := item["detail"].(string); ok {
 		clean := strings.Trim(strings.TrimSpace(detail), `"`)
@@ -633,6 +676,9 @@ func extractCandidateImportPath(item map[string]any, modulePath string) string {
 	return ""
 }
 
+// readLSPMessage reads one Content-Length-framed LSP message from r.
+//
+// It rejects oversized headers and bodies and returns framing or I/O errors.
 func readLSPMessage(r *bufio.Reader) ([]byte, error) {
 	contentLength := -1
 	headerSize := 0
@@ -669,6 +715,8 @@ func readLSPMessage(r *bufio.Reader) ([]byte, error) {
 	return body, nil
 }
 
+// readLSPHeaderLine reads one newline-terminated header line without exceeding
+// maxSize bytes.
 func readLSPHeaderLine(r *bufio.Reader, maxSize int) ([]byte, error) {
 	var line []byte
 	for {
@@ -686,6 +734,7 @@ func readLSPHeaderLine(r *bufio.Reader, maxSize int) ([]byte, error) {
 	}
 }
 
+// writeLSPMessage writes a Content-Length-framed LSP message while holding mu.
 func writeLSPMessage(w io.Writer, mu *sync.Mutex, body []byte) error {
 	mu.Lock()
 	defer mu.Unlock()

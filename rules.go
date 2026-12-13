@@ -13,25 +13,41 @@ import (
 )
 
 var (
+	// ErrWorkspaceRequired indicates that no usable workspace root is configured.
 	ErrWorkspaceRequired = errors.New("gopls-guard: workspace root is required")
-	ErrConfigNotFound    = errors.New("gopls-guard: goarch.json not found")
-	ErrInvalidConfig     = errors.New("gopls-guard: invalid goarch.json configuration")
+	// ErrConfigNotFound indicates that the workspace has no goarch.json file.
+	ErrConfigNotFound = errors.New("gopls-guard: goarch.json not found")
+	// ErrInvalidConfig indicates that goarch.json could not be read or parsed.
+	ErrInvalidConfig = errors.New("gopls-guard: invalid goarch.json configuration")
 )
 
+// LayerRule forbids selected import paths in source files matching Files.
 type LayerRule struct {
-	Name         string   `json:"name"`
-	Files        []string `json:"files"`
+	// Name identifies the rule and is included in the default diagnostic message.
+	Name string `json:"name"`
+	// Files contains workspace-relative file glob patterns.
+	Files []string `json:"files"`
+	// DenyPrefixes lists import paths forbidden in matching files.
 	DenyPrefixes []string `json:"denyPrefixes"`
-	Message      string   `json:"message"`
+	// Message optionally replaces the default diagnostic message.
+	Message string `json:"message"`
 }
 
+// RuleConfig defines module boundaries and layer dependency rules for a workspace.
 type RuleConfig struct {
-	ModulePath        string      `json:"modulePath"`
-	ModulesDir        string      `json:"modulesDir"`
-	PublicSubpackages []string    `json:"publicSubpackages"`
-	LayerRules        []LayerRule `json:"layerRules"`
+	// ModulePath is the module directive from go.mod; it is inferred when empty.
+	ModulePath string `json:"modulePath"`
+	// ModulesDir is the workspace-relative directory containing feature modules.
+	ModulesDir string `json:"modulesDir"`
+	// PublicSubpackages lists subpackages that other modules may import.
+	PublicSubpackages []string `json:"publicSubpackages"`
+	// LayerRules contains import restrictions for selected source files.
+	LayerRules []LayerRule `json:"layerRules"`
 }
 
+// RuleStore loads and caches the architecture rules for a workspace.
+//
+// Its methods are safe for concurrent use.
 type RuleStore struct {
 	mu            sync.RWMutex
 	workspaceRoot string
@@ -40,10 +56,14 @@ type RuleStore struct {
 	cfg           *RuleConfig
 }
 
+// NewRuleStore creates a rule store associated with root.
 func NewRuleStore(root string) *RuleStore {
 	return &RuleStore{workspaceRoot: root}
 }
 
+// SetWorkspace changes the workspace root and invalidates the cached config.
+//
+// An empty root is ignored.
 func (s *RuleStore) SetWorkspace(root string) {
 	if root == "" {
 		return
@@ -56,21 +76,31 @@ func (s *RuleStore) SetWorkspace(root string) {
 	s.mu.Unlock()
 }
 
+// Workspace returns the currently configured workspace root.
 func (s *RuleStore) Workspace() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.workspaceRoot
 }
 
-// Load reads and caches goarch.json from the workspace root, returning sentinel errors on failure.
+// Load reads and caches goarch.json from the workspace root.
+//
+// It avoids re-reading an unchanged file based on its modification time and
+// returns ErrWorkspaceRequired, ErrConfigNotFound, or ErrInvalidConfig when
+// loading fails.
 func (s *RuleStore) Load() (*RuleConfig, error) {
 	return s.load(false)
 }
 
+// Reload forces goarch.json to be read even if its modification time is unchanged.
+//
+// The cache is updated for valid JSON. A missing file clears the cache, while a
+// parse failure leaves the last valid configuration in place.
 func (s *RuleStore) Reload() (*RuleConfig, error) {
 	return s.load(true)
 }
 
+// load reads, validates, and optionally refreshes the cached workspace config.
 func (s *RuleStore) load(force bool) (*RuleConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -129,7 +159,10 @@ func (s *RuleStore) load(force bool) (*RuleConfig, error) {
 	return s.cfg, nil
 }
 
-// Get returns the active RuleConfig for LSP mode. Missing config is ignored for transparent passthrough.
+// Get returns the active configuration for LSP processing.
+//
+// A missing configuration disables custom rules. If a changed config is
+// invalid, the last successfully loaded configuration remains active.
 func (s *RuleStore) Get() *RuleConfig {
 	cfg, err := s.Load()
 	if err != nil {
@@ -144,6 +177,9 @@ func (s *RuleStore) Get() *RuleConfig {
 	return cfg
 }
 
+// readModulePathFromGoMod returns the module directive from a go.mod file.
+//
+// It returns an empty string if the file cannot be read or has no module line.
 func readModulePathFromGoMod(root *os.Root) string {
 	raw, err := root.ReadFile("go.mod")
 	if err != nil {
@@ -158,6 +194,7 @@ func readModulePathFromGoMod(root *os.Root) string {
 	return ""
 }
 
+// relativePath converts filePath to a workspace-relative slash-separated path.
 func (r *RuleConfig) relativePath(workspaceRoot, filePath string) string {
 	slashFile := filepath.ToSlash(filePath)
 	slashRoot := strings.TrimSuffix(filepath.ToSlash(workspaceRoot), "/")
@@ -172,6 +209,10 @@ func (r *RuleConfig) relativePath(workspaceRoot, filePath string) string {
 	return strings.TrimPrefix(slashFile, "/")
 }
 
+// EvaluateImport reports whether importPath is allowed from filePath.
+//
+// It applies cross-module visibility rules and matching layer rules. When an
+// import is denied, the returned reason describes the first rule that rejects it.
 func (r *RuleConfig) EvaluateImport(workspaceRoot, filePath, importPath string) (bool, string) {
 	if r == nil {
 		return true, ""
@@ -217,6 +258,7 @@ func (r *RuleConfig) EvaluateImport(workspaceRoot, filePath, importPath string) 
 	return true, ""
 }
 
+// isPublicSubpackage reports whether subPkg is listed as public or nested below one.
 func (r *RuleConfig) isPublicSubpackage(subPkg string) bool {
 	for _, pub := range r.PublicSubpackages {
 		pub = strings.Trim(pub, "/")
@@ -227,6 +269,10 @@ func (r *RuleConfig) isPublicSubpackage(subPkg string) bool {
 	return false
 }
 
+// matchesPrefix matches an import path exactly or as a descendant of prefix.
+//
+// A trailing slash on prefix is treated as a path boundary, not a literal part
+// of the import path.
 func matchesPrefix(importPath, prefix string) bool {
 	if base, ok := strings.CutSuffix(prefix, "/"); ok {
 		return importPath == base || strings.HasPrefix(importPath, prefix)
@@ -234,6 +280,7 @@ func matchesPrefix(importPath, prefix string) bool {
 	return importPath == prefix || strings.HasPrefix(importPath, prefix+"/")
 }
 
+// matchesAnyPattern reports whether target matches at least one file pattern.
 func matchesAnyPattern(patterns []string, target string) bool {
 	for _, p := range patterns {
 		if matchGlob(strings.TrimPrefix(filepath.ToSlash(p), "/"), target) {
@@ -243,6 +290,7 @@ func matchesAnyPattern(patterns []string, target string) bool {
 	return false
 }
 
+// matchGlob matches slash-separated paths with * and recursive ** segments.
 func matchGlob(pattern, target string) bool {
 	pSegs := strings.Split(pattern, "/")
 	tSegs := strings.Split(target, "/")

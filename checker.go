@@ -12,26 +12,39 @@ import (
 )
 
 var (
+	// ErrArchitectureViolation indicates that the workspace contains imports
+	// that violate its configured architecture rules.
 	ErrArchitectureViolation = errors.New("gopls-guard: architecture boundary violation")
 )
 
+// lspPosition is a zero-based position in an LSP document.
 type lspPosition struct {
 	Line      int `json:"line"`
 	Character int `json:"character"`
 }
 
+// lspRange is a half-open source range in an LSP document.
 type lspRange struct {
 	Start lspPosition `json:"start"`
 	End   lspPosition `json:"end"`
 }
 
 type Diagnostic struct {
-	Range    lspRange `json:"range"`
-	Severity int      `json:"severity"` // 1 = Error
-	Source   string   `json:"source"`
-	Message  string   `json:"message"`
+	// Range is the zero-based source range of the import that violates a rule.
+	Range lspRange `json:"range"`
+	// Severity is the LSP diagnostic severity; architecture violations use 1 (Error).
+	Severity int `json:"severity"` // 1 = Error
+	// Source identifies the diagnostic producer.
+	Source string `json:"source"`
+	// Message explains the violated architecture rule.
+	Message string `json:"message"`
 }
 
+// CheckContent parses Go imports in src and reports imports rejected by rules.
+//
+// workspaceRoot and filePath identify the workspace and source file for rule
+// matching. A nil rules value, or source that cannot currently be parsed, yields
+// no diagnostics.
 func CheckContent(workspaceRoot, filePath string, src []byte, rules *RuleConfig) []Diagnostic {
 	if rules == nil {
 		return nil
@@ -68,6 +81,10 @@ func CheckContent(workspaceRoot, filePath string, src []byte, rules *RuleConfig)
 	return diags
 }
 
+// RunCLICheck loads goarch.json from rootDir and checks Go files beneath it.
+//
+// It returns an error wrapping ErrArchitectureViolation when any rule is
+// violated, or an I/O/configuration error if the workspace cannot be checked.
 func RunCLICheck(rootDir string) error {
 	store := NewRuleStore(rootDir)
 	rules, err := store.Load()

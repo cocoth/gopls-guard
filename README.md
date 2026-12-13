@@ -52,7 +52,16 @@ VERSION=v1.2.3 make build
 VERSION=v1.2.3 make version-check
 ```
 
-Building directly with `go build` does not provide the Makefile's linker flags, so the binary reports the fallback version `dev`.
+### Install a tagged version with `go install`
+
+Use a version suffix so Go records the selected module release in the installed binary's build information:
+
+```sh
+go install -ldflags="-s -w" github.com/cocoth/gopls-guard@latest
+gopls-guard --version
+```
+
+For a reproducible installation, replace `@latest` with a specific tag, such as `@v0.1.0`. The version command reports that module version unless an explicit linker version overrides it. A local `go build` without version linker flags or a tagged module version reports the fallback `dev`.
 
 ### Download a release
 

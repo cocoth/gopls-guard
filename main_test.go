@@ -4,9 +4,60 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
+
+func TestResolveVersion(t *testing.T) {
+	tests := []struct {
+		name          string
+		linkerVersion string
+		mainPath      string
+		mainVersion   string
+		want          string
+	}{
+		{
+			name:          "linker version takes precedence",
+			linkerVersion: "v2.0.0",
+			mainPath:      modulePath,
+			mainVersion:   "v1.0.0",
+			want:          "v2.0.0",
+		},
+		{
+			name:          "uses installed module version",
+			linkerVersion: "dev",
+			mainPath:      modulePath,
+			mainVersion:   "v1.2.3",
+			want:          "v1.2.3",
+		},
+		{
+			name:          "ignores unrelated main module",
+			linkerVersion: "dev",
+			mainPath:      "example.com/another-app",
+			mainVersion:   "v9.9.9",
+			want:          "dev",
+		},
+		{
+			name:          "local development build",
+			linkerVersion: "dev",
+			mainPath:      modulePath,
+			mainVersion:   "(devel)",
+			want:          "dev",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &debug.BuildInfo{
+				Main: debug.Module{Path: tt.mainPath, Version: tt.mainVersion},
+			}
+			if got := resolveVersion(tt.linkerVersion, info); got != tt.want {
+				t.Fatalf("resolveVersion() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestRunCLI(t *testing.T) {
 	// 1. -version
